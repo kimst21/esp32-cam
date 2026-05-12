@@ -1,0 +1,265 @@
+#include "esp_camera.h"     // ESP32-CAM 카메라 드라이버
+#include <WiFi.h>           // WiFi 연결용
+#include <WiFiUdp.h>        // UDP 통신용 (좌표 + 캡처 트리거 수신)
+
+// ============================================================
+// 카메라 보드 모델 정의 (AI Thinker ESP32-CAM 기준)
+// ============================================================
+#define CAMERA_MODEL_AI_THINKER
+#include "camera_pins.h"    // 카메라 핀 정의 (CameraWebServer 예제에 포함됨)
+
+// ============================================================
+// WiFi 인증 정보 (본인 정보로 반드시 수정)
+// ============================================================
+const char *ssid = "YOUR_WIFI_SSID";
+const char *password = "YOUR_WIFI_PASSWORD";
+
+// ============================================================
+// UDP 설정 - 두 개의 포트를 사용
+// ============================================================
+const int UDP_PORT_COORD   = 4210;   // 좌표 수신 포트 (기존, PC hand.py와 일치)
+const int UDP_PORT_CAPTURE = 4211;   // 캡처 트리거 포트 (신규)
+
+WiFiUDP udp_coord;            // 좌표 수신용 UDP 객체
+WiFiUDP udp_capture;          // 캡처 트리거 수신용 UDP 객체 (신규)
+char packetBuffer[64];        // 수신 패킷 저장 버퍼
+
+// ============================================================
+// UART 설정 - 보통 115200을 쓰지만 JPEG 빠른 전송을 위해 921600으로 상향
+// ============================================================
+// UART2 사용 (UART0는 시리얼 모니터용으로 예약, UART1은 부트로더용)
+HardwareSerial picoSerial(2);
+const uint32_t UART_BAUD = 921600;   // 기존 115200 → 921600
+
+// ============================================================
+// JPEG 전송 SYNC 헤더 - Pico가 이걸 보면 JPEG 모드로 전환
+// ============================================================
+// 좌표 텍스트(ASCII)와 충돌하지 않는 바이트 조합 선택
+const uint8_t SYNC[4] = { 0xAA, 0x55, 0xBE, 0xEF };
+
+// ============================================================
+// CameraWebServer 함수 - 외부 파일(app_httpd.cpp)에 정의됨
+// HTTP 영상 스트리밍 서버를 시작 (포트 80, 81)
+// ============================================================
+void startCameraServer();
+
+// ============================================================
+// JPEG 캡처 후 UART 전송 함수 (이번에 새로 추가)
+// ============================================================
+void captureAndSendJPEG() {
+    Serial.println("[CAPTURE] requested");
+
+    // 1. 첫 번째 캡처는 버리고 두 번째를 사용
+    // 카메라 버퍼에 오래된 프레임이 있을 수 있어서 한 번 비워줌
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) {
+        esp_camera_fb_return(fb);
+    }
+    delay(50);   // 카메라가 새 프레임을 준비할 시간 부여
+
+    // 2. 실제 사용할 프레임 캡처
+    fb = esp_camera_fb_get();
+    if (!fb) {
+        Serial.println("[CAPTURE] camera_fb_get FAILED");
+        return;
+    }
+    if (fb->format != PIXFORMAT_JPEG) {
+        Serial.println("[CAPTURE] not JPEG format");
+        esp_camera_fb_return(fb);
+        return;
+    }
+
+    uint32_t len = fb->len;
+    Serial.printf("[CAPTURE] JPEG size = %u bytes\n", (unsigned)len);
+
+    // 3. SYNC 헤더 전송 (4 byte)
+    // Pico가 이 패턴을 보면 다음 데이터를 JPEG로 인식
+    picoSerial.write(SYNC, 4);
+
+    // 4. JPEG 길이 정보 전송 (4 byte, little endian)
+    // Pico가 총 몇 바이트의 JPEG가 올지 미리 알 수 있도록
+    uint8_t len_bytes[4];
+    len_bytes[0] = (uint8_t)( len        & 0xFF);
+    len_bytes[1] = (uint8_t)((len >>  8) & 0xFF);
+    len_bytes[2] = (uint8_t)((len >> 16) & 0xFF);
+    len_bytes[3] = (uint8_t)((len >> 24) & 0xFF);
+    picoSerial.write(len_bytes, 4);
+
+    // 5. JPEG 본체 데이터 전송
+    // 한 번에 다 보내면 Pico의 UART 버퍼가 처리 못 따라갈 수 있어 
+    // 512바이트씩 끊어서 보내고 그 사이에 짧은 지연을 둠
+    const size_t CHUNK = 512;
+    size_t sent = 0;
+    while (sent < len) {
+        size_t to_send = (len - sent > CHUNK) ? CHUNK : (len - sent);
+        picoSerial.write(fb->buf + sent, to_send);
+        picoSerial.flush();   // 전송 버퍼 비우기 (확실한 전송 보장)
+        sent += to_send;
+        delayMicroseconds(500);   // Pico에 처리 시간 부여 (0.5ms)
+    }
+
+    // 6. 프레임 버퍼 반환 (반드시 호출해야 다음 캡처가 가능)
+    esp_camera_fb_return(fb);
+
+    Serial.printf("[CAPTURE] sent %u bytes done\n", (unsigned)sent);
+}
+
+// ============================================================
+// setup() - 부팅 시 한 번 실행
+// ============================================================
+void setup() {
+    Serial.begin(115200);             // 시리얼 모니터용 (디버깅 출력)
+    Serial.setDebugOutput(true);
+    Serial.println();
+
+    // ---------- 카메라 설정 ----------
+    // OV2640 센서의 핀 매핑과 영상 포맷 설정
+    camera_config_t config;
+    config.ledc_channel = LEDC_CHANNEL_0;
+    config.ledc_timer = LEDC_TIMER_0;
+    
+    // 카메라 데이터 핀 (Y2~Y9: 8비트 픽셀 데이터)
+    config.pin_d0 = Y2_GPIO_NUM;
+    config.pin_d1 = Y3_GPIO_NUM;
+    config.pin_d2 = Y4_GPIO_NUM;
+    config.pin_d3 = Y5_GPIO_NUM;
+    config.pin_d4 = Y6_GPIO_NUM;
+    config.pin_d5 = Y7_GPIO_NUM;
+    config.pin_d6 = Y8_GPIO_NUM;
+    config.pin_d7 = Y9_GPIO_NUM;
+    
+    // 카메라 동기화 클럭 핀
+    config.pin_xclk = XCLK_GPIO_NUM;       // 외부 클럭
+    config.pin_pclk = PCLK_GPIO_NUM;       // 픽셀 클럭
+    config.pin_vsync = VSYNC_GPIO_NUM;     // 수직 동기
+    config.pin_href = HREF_GPIO_NUM;       // 수평 동기
+    
+    // I2C(SCCB) 통신 핀 (카메라 설정 제어용)
+    config.pin_sccb_sda = SIOD_GPIO_NUM;
+    config.pin_sccb_scl = SIOC_GPIO_NUM;
+    
+    // 전원 제어 핀
+    config.pin_pwdn = PWDN_GPIO_NUM;       // 카메라 전원 다운 핀
+    config.pin_reset = RESET_GPIO_NUM;     // 리셋 핀
+    
+    // 카메라 동작 파라미터
+    config.xclk_freq_hz = 20000000;            // 외부 클럭 20MHz
+    config.frame_size = FRAMESIZE_UXGA;        // 초기 해상도 (이후 QVGA로 변경)
+    config.pixel_format = PIXFORMAT_JPEG;      // JPEG 포맷 (스트리밍과 캡처 모두 사용)
+    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY; // 버퍼가 빌 때 캡처
+    config.fb_location = CAMERA_FB_IN_PSRAM;   // 프레임 버퍼를 PSRAM에 (큰 영상용)
+    config.jpeg_quality = 12;                  // JPEG 품질 (10~63, 낮을수록 고품질)
+    config.fb_count = 1;                       // 기본 버퍼 1개
+
+    // PSRAM 유무에 따른 추가 설정
+    if (config.pixel_format == PIXFORMAT_JPEG) {
+        if (psramFound()) {
+            config.jpeg_quality = 10;              // PSRAM 있으면 고품질
+            config.fb_count = 2;                   // 더블 버퍼링 (영상 처리와 전송 동시)
+            config.grab_mode = CAMERA_GRAB_LATEST; // 최신 프레임 우선
+        } else {
+            config.frame_size = FRAMESIZE_SVGA;    // PSRAM 없으면 해상도 낮춤
+            config.fb_location = CAMERA_FB_IN_DRAM;
+        }
+    } else {
+        config.frame_size = FRAMESIZE_240X240;
+    }
+
+    // 카메라 초기화
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        Serial.printf("Camera init failed with error 0x%x", err);
+        return;
+    }
+
+    // 센서별 추가 설정
+    sensor_t *s = esp_camera_sensor_get();
+    
+    // OV3660 센서는 영상이 뒤집혀 나오므로 보정
+    if (s->id.PID == OV3660_PID) {
+        s->set_vflip(s, 1);
+        s->set_brightness(s, 1);
+        s->set_saturation(s, -2);
+    }
+    
+    // 운영 해상도를 QVGA(320x240)로 설정
+    // 시작 시 UXGA로 설정했지만, fps 향상을 위해 QVGA로 낮춤
+    // QVGA에서 약 6fps, MediaPipe 손 검출에 충분한 해상도
+    if (config.pixel_format == PIXFORMAT_JPEG) {
+        s->set_framesize(s, FRAMESIZE_QVGA);
+    }
+
+    // ---------- WiFi 연결 ----------
+    WiFi.begin(ssid, password);
+    WiFi.setSleep(false);    // 슬립 비활성화 (영상 스트리밍 안정성 향상)
+
+    Serial.print("WiFi connecting");
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println();
+    Serial.println("WiFi connected");
+
+    // ---------- HTTP 영상 스트리밍 서버 시작 ----------
+    // 포트 80: 카메라 설정 페이지
+    // 포트 81: 영상 스트림 (PC hand.py가 이 포트로 영상 받음)
+    startCameraServer();
+
+    Serial.print("Camera Ready! Use 'http://");
+    Serial.print(WiFi.localIP());          // 할당받은 IP 출력 (PC가 이 IP로 접속)
+    Serial.println("' to connect");
+
+    // ---------- UDP 두 개 listen 시작 ----------
+    udp_coord.begin(UDP_PORT_COORD);
+    Serial.printf("UDP COORD listening on port %d\n", UDP_PORT_COORD);
+
+    udp_capture.begin(UDP_PORT_CAPTURE);
+    Serial.printf("UDP CAPTURE listening on port %d\n", UDP_PORT_CAPTURE);
+
+    // ---------- UART2 시작 (Pico와 통신, 921600 baud) ----------
+    // RX = GPIO 15, TX = GPIO 14 (ESP32-CAM에서 카메라가 안 쓰는 핀)
+    picoSerial.begin(UART_BAUD, SERIAL_8N1, 15, 14);
+    Serial.printf("UART to Pico ready at %u baud\n", (unsigned)UART_BAUD);
+}
+
+// ============================================================
+// loop() - 무한 반복 실행
+// 두 개의 UDP 채널을 폴링하면서 받은 데이터를 처리
+// ============================================================
+void loop() {
+    // ---------- 1. 좌표 패킷 처리 (포트 4210) ----------
+    int packetSize = udp_coord.parsePacket();
+    if (packetSize) {
+        int len = udp_coord.read(packetBuffer, sizeof(packetBuffer) - 1);
+        if (len > 0) packetBuffer[len] = '\0';   // 문자열 종료자
+
+        // 시리얼 모니터에 디버그 출력
+        Serial.print("[RX] ");
+        Serial.println(packetBuffer);
+
+        // 받은 좌표를 그대로 UART로 Pico에 전달 (텍스트 그대로 중계)
+        picoSerial.print(packetBuffer);
+        picoSerial.println();
+    }
+
+    // ---------- 2. 캡처 트리거 처리 (포트 4211, 신규) ----------
+    int capSize = udp_capture.parsePacket();
+    if (capSize) {
+        char trigBuf[8];
+        int len = udp_capture.read(trigBuf, sizeof(trigBuf) - 1);
+        if (len > 0) trigBuf[len] = '\0';
+
+        Serial.print("[RX-CAP] ");
+        Serial.println(trigBuf);
+
+        // "C" 신호면 JPEG 캡처하고 Pico로 전송
+        if (trigBuf[0] == 'C') {
+            captureAndSendJPEG();
+        }
+    }
+
+    // 1ms 대기 (CPU 사용률 감소)
+    // 카메라 서버는 별도 태스크로 동작하므로 이 대기가 영상에 영향 없음
+    delay(1);
+}
